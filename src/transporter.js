@@ -13,13 +13,17 @@ import {
 /**
  * Single-resolution transport solver. Represents one level of the coarse-to-fine cascade.
  *
- * Each iteration:
+ * Minimizes the H^-1 distance between the transported light and the target by
+ * gradient descent over curl-free transport maps. Each iteration:
  *   1. Compute density (area change) from displacements
  *   2. Render caustics via displaced mesh rasterization + additive blending
- *   3. Compute error: target - caustics
- *   4. Poisson solve on error → gradient → flow field
- *   5. Helmholtz decomposition (remove curl from flow)
- *   6. Update displacements by curl-free flow * stepSize
+ *   3. Residual: target - caustics, with its mean removed
+ *   4. Neumann Poisson solve on the residual, then its gradient
+ *   5. Pull the gradient back to the source plane
+ *   6. Project onto curl-free fields with a second Neumann solve
+ *   7. Step the displacements, with slight viscosity to stop the mesh folding
+ *
+ * Neumann conditions keep light inside the frame but let it slide along the edges.
  */
 export class TransportLevel {
     /**
@@ -41,34 +45,34 @@ export class TransportLevel {
 
         // Displacement field: (res+1) x (res+1), vertices at cell corners
         this.displacements = createFBO(gl, res + 1, res + 1, 'RGBA32F', gl.LINEAR);
+        this.nextDisplacements = createFBO(gl, res + 1, res + 1, 'RGBA32F', gl.LINEAR);
 
         // Per-cell density (area compression ratio)
         this.densities = createFBO(gl, res, res, 'RGBA32F', gl.LINEAR);
 
         // Caustic lightmap: higher res with MSAA for smooth triangle rasterization
-        this.lightmap = createMSAAFBO(gl, lpRes, lpRes, 'RGBA32F', 16);
+        this.lightmap = createMSAAFBO(gl, lpRes, lpRes, 'R32F', 16);
 
-        // Error: target - lightmap
-        this.difference = createFBO(gl, res, res, 'RGBA32F', gl.LINEAR);
+        // Successive 2x2 averages of the lightmap, ending at res x res
+        this.lightmapMips = [];
+        for (let n = lpRes / 2; n >= res; n /= 2) {
+            this.lightmapMips.push(createFBO(gl, n, n, 'R32F', gl.LINEAR));
+        }
 
-        // Gradient of Poisson solution
-        this.gradient = createFBO(gl, res, res, 'RG32F', gl.LINEAR);
+        // Residual: target - lightmap, before and after removing the mean
+        this.rawDifference = createFBO(gl, res, res, 'R32F', gl.LINEAR);
+        this.difference = createFBO(gl, res, res, 'R32F', gl.LINEAR);
 
-        // Flow vectors (before Helmholtz decomposition)
-        this.flow = createFBO(gl, res, res, 'RG32F', gl.LINEAR);
+        // Poisson solution of the residual
+        this.poissonResult = createFBO(gl, res, res, 'R32F', gl.LINEAR);
 
-        // Divergence (scalar)
+        // Node-centered vector fields
+        this.gradient = createFBO(gl, res + 1, res + 1, 'RG32F', gl.LINEAR);
+        this.flow = createFBO(gl, res + 1, res + 1, 'RG32F', gl.LINEAR);
+
+        // Negated divergence, and the potential recovered from it
         this.divergence = createFBO(gl, res, res, 'R32F', gl.LINEAR);
-
-        // Heightmap from Helmholtz decomposition
         this.heightmap = createFBO(gl, res, res, 'R32F', gl.LINEAR);
-
-        // Poisson solution of the difference (for debug display)
-        this.poissonResult = createFBO(gl, res, res, 'RG32F', gl.LINEAR);
-
-        // Scratch buffers
-        this.tempA = createFBO(gl, res, res, 'RG32F', gl.LINEAR);
-        this.tempB = createFBO(gl, res, res, 'RG32F', gl.LINEAR);
 
         // Grid mesh for displaced rasterization
         this.grid = createGridVAO(gl, res);
@@ -76,12 +80,13 @@ export class TransportLevel {
 
     /**
      * Initialize displacements by upsampling from a previous (coarser) level's texture.
-     * Linear filtering on the source texture handles interpolation.
      */
     initFromPrevious(prevDisplacementTexture) {
-        fullscreenPass(this.gl, this.programs.copy, {
+        fullscreenPass(this.gl, this.programs.upsampleNodes, {
                 map: prevDisplacementTexture
-            }, {},
+            }, {
+                resolution: this.resolution
+            },
             this.displacements
         );
     }
@@ -100,9 +105,10 @@ export class TransportLevel {
 
     /**
      * Run one full solver iteration.
-     * @param {WebGLTexture} targetTexture - the target image texture
-     * @param {WebGLTexture} sourceTexture - the source irradiance texture (or null for uniform)
-     * @param {number} stepSize - gradient descent step size
+     * @param {WebGLTexture} targetTexture - target image, averaged down to this level's resolution
+     * @param {WebGLTexture} sourceTexture - the source irradiance texture
+     * @param {number} stepSize - fraction of the (linearized) error removed per iteration
+     * @param {number} targetScale - multiplier applied to the target
      */
     iterate(targetTexture, sourceTexture, stepSize, targetScale = 1.0) {
         const gl = this.gl;
@@ -132,103 +138,89 @@ export class TransportLevel {
                 blendAdditive: true
             }
         );
-        // Resolve MSAA → readable texture
+        // Resolve MSAA → readable texture, then average down to one value per cell
         this.lightmap.resolve();
+        let light = this.lightmap;
+        for (const mip of this.lightmapMips) {
+            fullscreenPass(gl, progs.restrict, {
+                map: light.texture
+            }, {}, mip);
+            light = mip;
+        }
 
-        // --- 3. Error: target - current lightmap ---
+        // --- 3. Residual: target - current lightmap ---
+        // Its mean is light that transport can't create or destroy, and a Neumann
+        // problem is only solvable without it.
         fullscreenPass(gl, progs.subtract, {
                 A: targetTexture,
-                B: this.lightmap.texture
+                B: light.texture
             }, {
                 targetScale
             },
-            this.difference
+            this.rawDifference
         );
+        this.poissonSolver.removeMean(this.rawDifference, this.difference, res);
 
-        // --- 4. Poisson solve on error ---
+        // --- 4. Poisson solve on the residual, and its gradient ---
         this.poissonSolver.solve(this.difference, this.poissonResult, res);
+        this.computeGradient(this.poissonResult);
 
-        // --- 5. Gradient of Poisson solution ---
-        fullscreenPass(gl, progs.gradient, {
-                map: this.poissonResult.texture
-            }, {
-                resolution: res
-            },
-            this.gradient
-        );
-
-        // --- 6. Calculate flow vectors (semi-Lagrangian advection) ---
-        // UV remapping from displacement-texel space is done inside the fragment shader
+        // --- 5. Pull the gradient back through the transport map ---
         fullscreenPass(gl, progs.calculateFlow, {
-                map_delta: this.gradient.texture,
-                uv_tex: this.displacements.texture,
+                gradient: this.gradient.texture,
+                displacements: this.displacements.texture,
+                densities: this.densities.texture,
             }, {
                 resolution: res
             },
             this.flow
         );
 
-        // --- 7. Helmholtz decomposition: remove curl from flow ---
-        // 7a. Divergence of flow field
-        fullscreenPass(gl, progs.divergence, {
-                map: this.flow.texture
+        // --- 6. Helmholtz projection: keep the curl-free part of the flow ---
+        this.computeDivergence(this.flow, 1.0);
+        this.poissonSolver.solve(this.divergence, this.heightmap, res);
+        this.computeGradient(this.heightmap);
+
+        // --- 7. Update displacements (clip units are twice uv units) ---
+        fullscreenPass(gl, progs.updateDisplacements, {
+                displacements: this.displacements.texture,
+                flow: this.gradient.texture
             }, {
-                resolution: res
+                stepSize: 2.0 * stepSize
+            },
+            this.nextDisplacements
+        );
+        [this.displacements, this.nextDisplacements] = [this.nextDisplacements, this.displacements];
+    }
+
+    computeGradient(potential) {
+        fullscreenPass(this.gl, this.programs.gradient, {
+                map: potential.texture
+            }, {
+                resolution: this.resolution
+            },
+            this.gradient
+        );
+    }
+
+    computeDivergence(field, scale) {
+        fullscreenPass(this.gl, this.programs.divergence, {
+                map: field.texture
+            }, {
+                resolution: this.resolution,
+                scale
             },
             this.divergence
-        );
-
-        // 7b. Poisson solve on divergence (needs good low-freq convergence to remove curl)
-        this.poissonSolver.solveMultiVCycle(this.divergence, this.heightmap, res, 8, 80);
-
-        // 7c. Gradient of solution = curl-free component
-        fullscreenPass(gl, progs.gradient, {
-                map: this.heightmap.texture
-            }, {
-                resolution: res
-            },
-            this.tempA
-        );
-
-        // --- 8. Update displacements ---
-        // Copy current displacements to tempB
-        fullscreenPass(gl, progs.copy, {
-                map: this.displacements.texture
-            }, {},
-            this.tempB
-        );
-
-        // new_disp = old_disp + stepSize * curl_free_flow
-        fullscreenPass(gl, progs.addMult, {
-                A: this.tempB.texture,
-                B: this.tempA.texture
-            }, {
-                stepSize: stepSize,
-                resolution: res
-            },
-            this.displacements
         );
     }
 
     /**
-     * Recover the final heightmap from the displacement field.
-     * (divergence of displacements → Poisson solve)
+     * Recover the heightmap h whose gradient is the displacement field, with the
+     * lens spanning [0, 1] and displacements measured in the same units.
      */
     recoverHeightmap() {
-        const gl = this.gl;
-        const res = this.resolution;
-
-        fullscreenPass(gl, this.programs.divergence, {
-                map: this.displacements.texture
-            }, {
-                resolution: res
-            },
-            this.divergence
-        );
-        this.poissonSolver.solveMultiVCycle(this.divergence, this.heightmap, res, 8, 80, {
-            neumann: true
-        });
-
+        this.computeDivergence(this.displacements, 0.5);
+        this.poissonSolver.solve(this.divergence, this.heightmap, this.resolution, 10);
         return this.heightmap;
     }
 
@@ -238,16 +230,17 @@ export class TransportLevel {
     destroy() {
         const gl = this.gl;
         destroyFBO(gl, this.displacements);
+        destroyFBO(gl, this.nextDisplacements);
         destroyFBO(gl, this.densities);
         this.lightmap.destroy();
+        for (const mip of this.lightmapMips) destroyFBO(gl, mip);
+        destroyFBO(gl, this.rawDifference);
         destroyFBO(gl, this.difference);
         destroyFBO(gl, this.poissonResult);
         destroyFBO(gl, this.gradient);
         destroyFBO(gl, this.flow);
         destroyFBO(gl, this.divergence);
         destroyFBO(gl, this.heightmap);
-        destroyFBO(gl, this.tempA);
-        destroyFBO(gl, this.tempB);
         destroyGridVAO(gl, this.grid);
     }
 }

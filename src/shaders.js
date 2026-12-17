@@ -36,15 +36,11 @@ void main() {
 
     // Map vertex UV to displacement texel center
     // Displacement texture is (resolution+1) x (resolution+1)
-    vec2 disp_coord = (uv * (resolution + 1.0) + 0.5) / (resolution + 2.0);
+    vec2 disp_coord = (uv * resolution + 0.5) / (resolution + 1.0);
     vec2 samp = texture(displacements, disp_coord).rg;
     gl_Position.xy += samp.xy;
 }
 `;
-
-// Note: the original used a separate calculateFlowVert that remapped UVs via
-// uv = (position*(res+2) - 0.5)/(res+1). That UV remapping is now folded into
-// calculateFlowFrag so we can use a standard fullscreen pass.
 
 // =============== Fragment Shaders =============== //
 
@@ -99,7 +95,10 @@ void main() {
     float nominal_area = out_texel_width * out_texel_width * 4.0;
     float area = tri_area(c_00, c_10, c_11) + tri_area(c_00, c_11, c_01);
 
-    outColor.rgb = vec3(nominal_area / area);
+    // A nearly collapsed cell can land on a single MSAA sample and show up as a spurious
+    // hotspot. 256 is the density at which a cell covers about one sample (8x8 texels, 4x MSAA).
+    const float MAX_DENSITY = 256.0;
+    outColor.rgb = vec3(min(nominal_area / max(area, 1e-20), MAX_DENSITY));
 }
 `;
 
@@ -110,144 +109,223 @@ out vec4 outColor;
 uniform sampler2D densities;
 uniform sampler2D source;
 void main() {
-    outColor.r = texture(densities, uv).r * texture(source, uv).r;
+    // One density per cell: interpolating between cells would not conserve light
+    ivec2 size = textureSize(densities, 0);
+    float density = texelFetch(densities, min(ivec2(uv * vec2(size)), size - 1), 0).r;
+    outColor.r = density * texture(source, uv).r;
     outColor.a = 1.0;
 }
 `;
 
+// Grid conventions for the shaders below:
+//   cells: N x N texels, centers at (i + 0.5) / N  (densities, residuals, potentials)
+//   nodes: (N+1) x (N+1) texels, at i / N          (displacements, gradients, flow)
+
 export const subtractFrag = `#version 300 es
 precision highp float;
+precision highp sampler2D;
 in vec2 uv;
 out vec4 outColor;
 uniform sampler2D A;
 uniform sampler2D B;
 uniform float targetScale;
 void main() {
-    float n1 = texture(A, uv).r * targetScale;
-    float n2 = texture(B, uv).r;
-    outColor.r = n1 - n2;
-
-    float border = 0.04;
-    float d = min(min(uv.x, 1.0 - uv.x), min(uv.y, 1.0 - uv.y));
-    float mask = smoothstep(0.0, border, d);
-    if(mask < 0.99) outColor.r = 0.0;
-    outColor.a = 1.0;
+    outColor = vec4(texture(A, uv).r * targetScale - texture(B, uv).r, 0.0, 0.0, 1.0);
 }
 `;
 
-export const poissonFrag = `#version 300 es
+export const subtractMeanFrag = `#version 300 es
 precision highp float;
-in vec2 uv;
+precision highp sampler2D;
+out vec4 outColor;
+uniform sampler2D map;
+uniform sampler2D mean; // 1x1
+void main() {
+    float v = texelFetch(map, ivec2(gl_FragCoord.xy), 0).r - texelFetch(mean, ivec2(0), 0).r;
+    outColor = vec4(v, 0.0, 0.0, 1.0);
+}
+`;
+
+// Halve the resolution by averaging 2x2 blocks. Preserves the mean exactly.
+export const restrictFrag = `#version 300 es
+precision highp float;
+precision highp sampler2D;
+out vec4 outColor;
+uniform sampler2D map;
+void main() {
+    ivec2 p = 2 * ivec2(gl_FragCoord.xy);
+    float v = texelFetch(map, p, 0).r
+            + texelFetch(map, p + ivec2(1, 0), 0).r
+            + texelFetch(map, p + ivec2(0, 1), 0).r
+            + texelFetch(map, p + ivec2(1, 1), 0).r;
+    outColor = vec4(0.25 * v, 0.0, 0.0, 1.0);
+}
+`;
+
+// Sum of neighbor differences. Clamping the index mirrors the edge cell into a
+// ghost cell, which is the homogeneous Neumann condition du/dn = 0.
+const neumannLaplacian = `
+float at(sampler2D u, ivec2 p) {
+    return texelFetch(u, clamp(p, ivec2(0), textureSize(u, 0) - 1), 0).r;
+}
+float laplacian(sampler2D u, ivec2 p) {
+    return at(u, p + ivec2(1, 0)) + at(u, p - ivec2(1, 0))
+         + at(u, p + ivec2(0, 1)) + at(u, p - ivec2(0, 1)) - 4.0 * at(u, p);
+}
+`;
+
+// Damped Jacobi for -laplacian(u) = f. Undamped Jacobi never removes the
+// checkerboard mode, so it can't be used as a multigrid smoother.
+export const smoothFrag = `#version 300 es
+precision highp float;
+precision highp sampler2D;
 out vec4 outColor;
 uniform float resolution;
-uniform sampler2D map_density;
-uniform sampler2D map_iter;
+uniform sampler2D u;
+uniform sampler2D f;
+${neumannLaplacian}
 void main() {
-    // Dirichlet BC: force zero at boundary texels
-    float halfTexel = 0.5 / resolution;
-    if (uv.x < halfTexel * 1.5 || uv.x > 1.0 - halfTexel * 1.5 ||
-        uv.y < halfTexel * 1.5 || uv.y > 1.0 - halfTexel * 1.5) {
-        outColor = vec4(0.0, 0.0, 0.0, 1.0);
-        return;
-    }
-    float s1 = texture(map_iter, uv + vec2(0.0,  1.0) / resolution).x;
-    float s2 = texture(map_iter, uv + vec2(0.0, -1.0) / resolution).x;
-    float s3 = texture(map_iter, uv + vec2( 1.0, 0.0) / resolution).x;
-    float s4 = texture(map_iter, uv + vec2(-1.0, 0.0) / resolution).x;
-    float invResSq = 1.0 / (resolution * resolution);
-    outColor.r = (s1 + s2 + s3 + s4 + texture(map_density, uv).x * invResSq) * 0.25;
-    outColor.a = 1.0;
+    ivec2 p = ivec2(gl_FragCoord.xy);
+    float h2 = 1.0 / (resolution * resolution);
+    float correction = 0.25 * (laplacian(u, p) + h2 * at(f, p));
+    outColor = vec4(at(u, p) + 0.8 * correction, 0.0, 0.0, 1.0);
 }
 `;
 
-// Neumann BC variant: zero-derivative at boundaries (CLAMP_TO_EDGE handles neighbor reflection)
-export const poissonNeumannFrag = `#version 300 es
+export const residualFrag = `#version 300 es
 precision highp float;
-in vec2 uv;
+precision highp sampler2D;
 out vec4 outColor;
 uniform float resolution;
-uniform sampler2D map_density;
-uniform sampler2D map_iter;
+uniform sampler2D u;
+uniform sampler2D f;
+${neumannLaplacian}
 void main() {
-    float s1 = texture(map_iter, uv + vec2(0.0,  1.0) / resolution).x;
-    float s2 = texture(map_iter, uv + vec2(0.0, -1.0) / resolution).x;
-    float s3 = texture(map_iter, uv + vec2( 1.0, 0.0) / resolution).x;
-    float s4 = texture(map_iter, uv + vec2(-1.0, 0.0) / resolution).x;
-    float invResSq = 1.0 / (resolution * resolution);
-    outColor.r = (s1 + s2 + s3 + s4 + texture(map_density, uv).x * invResSq) * 0.25;
-    outColor.a = 1.0;
+    ivec2 p = ivec2(gl_FragCoord.xy);
+    float r = at(f, p) + resolution * resolution * laplacian(u, p);
+    outColor = vec4(r, 0.0, 0.0, 1.0);
 }
 `;
 
+// Add the bilinearly interpolated coarse-grid error to the fine solution.
+export const correctFrag = `#version 300 es
+precision highp float;
+precision highp sampler2D;
+in vec2 uv;
+out vec4 outColor;
+uniform sampler2D u;
+uniform sampler2D coarse;
+void main() {
+    outColor = vec4(texture(u, uv).r + texture(coarse, uv).r, 0.0, 0.0, 1.0);
+}
+`;
+
+// Cell potential -> node gradient. The clamped lookups make the normal component
+// zero on the border while leaving the tangential component free.
 export const gradientFrag = `#version 300 es
 precision highp float;
-in vec2 uv;
+precision highp sampler2D;
 out vec4 outColor;
 uniform float resolution;
 uniform sampler2D map;
 void main() {
-    float s1 = texture(map, uv + vec2( 1.0, 0.0) / resolution).x;
-    float s2 = texture(map, uv + vec2(-1.0, 0.0) / resolution).x;
-    float s3 = texture(map, uv + vec2(0.0,  1.0) / resolution).x;
-    float s4 = texture(map, uv + vec2(0.0, -1.0) / resolution).x;
-    outColor.r = (s1 - s2) * resolution;
-    outColor.g = (s3 - s4) * resolution;
-    outColor.a = 1.0;
+    ivec2 hi = ivec2(gl_FragCoord.xy);
+    ivec2 last = textureSize(map, 0) - 1;
+    ivec2 a = clamp(hi - 1, ivec2(0), last);
+    ivec2 b = clamp(hi, ivec2(0), last);
+    float m00 = texelFetch(map, a, 0).r;
+    float m10 = texelFetch(map, ivec2(b.x, a.y), 0).r;
+    float m01 = texelFetch(map, ivec2(a.x, b.y), 0).r;
+    float m11 = texelFetch(map, b, 0).r;
+    vec2 g = 0.5 * resolution * vec2(m10 + m11 - m00 - m01, m01 + m11 - m00 - m10);
+    outColor = vec4(g, 0.0, 1.0);
 }
 `;
 
+// Pull the gradient back through the transport map: flow(x) = grad(T(x)) / density(x).
+// The residual changes by -div(density * flow), so dividing by density makes bright and
+// dark regions converge at the same rate. The floor keeps near-empty regions from overshooting.
+// Displacements are in clip units, which are twice uv units.
 export const calculateFlowFrag = `#version 300 es
 precision highp float;
-in vec2 uv;
+precision highp sampler2D;
 out vec4 outColor;
-uniform sampler2D map_delta;
-uniform sampler2D uv_tex;
+uniform sampler2D gradient;
+uniform sampler2D displacements;
+uniform sampler2D densities;
 uniform float resolution;
+const float DENSITY_FLOOR = 1.0;
 void main() {
-    // Remap UV to cover the (res+1) displacement texture coordinate space
-    // (original code did this in the vertex shader)
-    vec2 remapped_uv = (uv * (resolution + 2.0) - 0.5) / (resolution + 1.0);
-
-    // disp_coord = (remapped_uv * (res+1) + 0.5) / (res+2) simplifies to just uv
-    // (the vertex→fragment transforms cancel out)
-    // Sample displacement at remapped coord, offset by half displacement (semi-Lagrangian)
-    vec2 adapted_coords = uv + texture(uv_tex, remapped_uv).rg * 0.5;
-    outColor.rgb = texture(map_delta, adapted_coords).rgb / resolution;
-    outColor.a = 1.0;
+    ivec2 p = ivec2(gl_FragCoord.xy);
+    float density = texture(densities, vec2(p) / resolution).r;
+    vec2 pos = vec2(p) / resolution + 0.5 * texelFetch(displacements, p, 0).rg;
+    vec2 coord = (clamp(pos, 0.0, 1.0) * resolution + 0.5) / (resolution + 1.0);
+    outColor = vec4(texture(gradient, coord).rg / max(density, DENSITY_FLOOR), 0.0, 1.0);
 }
 `;
 
-export const addMultFrag = `#version 300 es
-precision highp float;
-in vec2 uv;
-out vec4 outColor;
-uniform sampler2D A;
-uniform sampler2D B;
-uniform float stepSize;
-uniform float resolution;
-void main() {
-    // Pin boundary vertices: smooth falloff over ~2 vertices from each edge
-    float border = 2.0 / resolution;
-    float d = min(min(uv.x, 1.0 - uv.x), min(uv.y, 1.0 - uv.y));
-    float mask = smoothstep(0.0, border, d);
-    outColor.rgb = (texture(A, uv).rgb + texture(B, uv).rgb * stepSize) * mask;
-    outColor.a = 1.0;
-}
-`;
-
+// Node vectors -> negated cell divergence, the right-hand side of -laplacian(h) = -div(F).
 export const divergenceFrag = `#version 300 es
 precision highp float;
-in vec2 uv;
+precision highp sampler2D;
 out vec4 outColor;
 uniform float resolution;
+uniform float scale;
 uniform sampler2D map;
 void main() {
-    float s1 = texture(map, uv + vec2( 1.0, 0.0) / resolution).x;
-    float s2 = texture(map, uv + vec2(-1.0, 0.0) / resolution).x;
-    float s3 = texture(map, uv + vec2(0.0,  1.0) / resolution).y;
-    float s4 = texture(map, uv + vec2(0.0, -1.0) / resolution).y;
-    outColor.r = -((s1 - s2) + (s3 - s4)) / resolution;
-    outColor.a = 1.0;
+    ivec2 p = ivec2(gl_FragCoord.xy);
+    vec2 v00 = texelFetch(map, p, 0).rg;
+    vec2 v10 = texelFetch(map, p + ivec2(1, 0), 0).rg;
+    vec2 v01 = texelFetch(map, p + ivec2(0, 1), 0).rg;
+    vec2 v11 = texelFetch(map, p + ivec2(1, 1), 0).rg;
+    float div = 0.5 * resolution * (v10.x + v11.x - v00.x - v01.x + v01.y + v11.y - v00.y - v10.y);
+    outColor = vec4(-scale * div, 0.0, 0.0, 1.0);
+}
+`;
+
+// Step the displacements, with a little viscosity. Where light is strongly compressed, the
+// mesh is finer than the residual's grid, so the residual can't see small folds and they
+// would grow until the mesh tangles. The viscosity is uniform, which keeps the field curl-free.
+export const updateDisplacementsFrag = `#version 300 es
+precision highp float;
+precision highp sampler2D;
+out vec4 outColor;
+uniform sampler2D displacements;
+uniform sampler2D flow;
+uniform float stepSize;
+const float VISCOSITY = 0.02;
+
+// Mirror across the border: the normal component is odd, so it stays zero there,
+// and the tangential component is even, so it can slide.
+vec2 neighbor(ivec2 p, ivec2 offset) {
+    ivec2 q = p + offset;
+    ivec2 inside = clamp(q, ivec2(0), textureSize(displacements, 0) - 1);
+    if (q == inside) return texelFetch(displacements, q, 0).rg;
+    vec2 mirrored = texelFetch(displacements, p - offset, 0).rg;
+    return offset.x != 0 ? vec2(-mirrored.x, mirrored.y) : vec2(mirrored.x, -mirrored.y);
+}
+
+void main() {
+    ivec2 p = ivec2(gl_FragCoord.xy);
+    vec2 d = texelFetch(displacements, p, 0).rg;
+    vec2 average = 0.25 * (neighbor(p, ivec2(1, 0)) + neighbor(p, ivec2(-1, 0))
+                         + neighbor(p, ivec2(0, 1)) + neighbor(p, ivec2(0, -1)));
+    d += VISCOSITY * (average - d) + stepSize * texelFetch(flow, p, 0).rg;
+    outColor = vec4(d, 0.0, 1.0);
+}
+`;
+
+// Interpolate node data from a coarser grid, keeping border nodes on the border.
+export const upsampleNodesFrag = `#version 300 es
+precision highp float;
+precision highp sampler2D;
+out vec4 outColor;
+uniform sampler2D map;
+uniform float resolution;
+void main() {
+    vec2 coarseNodes = vec2(textureSize(map, 0));
+    vec2 pos = floor(gl_FragCoord.xy) / resolution;
+    outColor = texture(map, (pos * (coarseNodes - 1.0) + 0.5) / coarseNodes);
 }
 `;
 

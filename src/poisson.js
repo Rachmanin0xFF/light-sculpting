@@ -6,202 +6,153 @@ import {
     fullscreenPass
 } from './gl.js';
 
+const COARSEST = 2;
+const SMOOTHING_STEPS = 2;
+const COARSEST_STEPS = 16;
+
 /**
- * Multigrid Poisson solver using Jacobi relaxation on a hierarchy of grid resolutions.
+ * Geometric multigrid solver for  -∇²u = f  on the unit square with ∂u/∂n = 0.
  *
- * Solves  ∇²u = f  using ping-pong FBO pairs at each scale.
- * Linear-filtered textures handle inter-scale prolongation/restriction automatically.
+ * The Neumann problem only has a solution when f integrates to zero, and then only
+ * up to a constant. solve() removes the mean of f, computed on the GPU by averaging
+ * down to a 1x1 texture.
+ *
+ * Resolutions must be powers of two.
  */
 export class PoissonSolver {
     /**
      * @param {WebGL2RenderingContext} gl
-     * @param {object} programs - { poisson: compiled program with poissonFrag }
+     * @param {object} programs - compiled shader programs
      * @param {number} maxResolution - the finest resolution to support
      */
     constructor(gl, programs, maxResolution) {
         this.gl = gl;
-        this.poissonProg = programs.poisson;
-        this.poissonNeumannProg = programs.poissonNeumann;
-        this.copyProg = programs.copy;
+        this.programs = programs;
 
-        // Build grid hierarchy: halving from maxResolution down to 8
+        const create = n => createFBO(gl, n, n, 'R32F', gl.LINEAR);
+
+        // Coarsest first
         this.levels = [];
-        for (let n = maxResolution; n >= 8; n = Math.floor(n / 2)) {
-            this.levels.unshift({
+        for (let n = COARSEST; n <= maxResolution; n *= 2) {
+            this.levels.push({
                 resolution: n,
-                a: createFBO(gl, n, n, 'R32F', gl.LINEAR),
-                b: createFBO(gl, n, n, 'R32F', gl.LINEAR),
+                u: create(n),
+                uNext: create(n),
+                f: create(n),
+                residual: create(n),
             });
         }
+        this.mean = create(1);
     }
 
-    /**
-     * Clear all grid levels to zero.
-     */
-    clearAll() {
-        const gl = this.gl;
-        for (const level of this.levels) {
-            for (const fbo of [level.a, level.b]) {
-                gl.bindFramebuffer(gl.FRAMEBUFFER, fbo.framebuffer);
-                gl.viewport(0, 0, fbo.width, fbo.height);
-                gl.clearColor(0, 0, 0, 0);
-                gl.clear(gl.COLOR_BUFFER_BIT);
-            }
-        }
-        gl.bindFramebuffer(gl.FRAMEBUFFER, null);
-    }
-
-    /**
-     * Run Jacobi iterations at a given level index, ping-ponging between a and b.
-     * @param {object} inputFBO - the RHS texture (f in ∇²u = f)
-     * @param {number} levelIdx - index into this.levels
-     * @param {number} subIter - number of Jacobi iterations
-     * @param {WebGLTexture|null} seedTexture - if provided, seed from this texture on first iteration
-     */
-    relaxLevel(inputFBO, levelIdx, subIter, seedTexture = null, prog = null) {
-        const level = this.levels[levelIdx];
-        const shader = prog || this.poissonProg;
-
-        for (let j = 0; j < subIter; j++) {
-            let sourceB = level.b;
-            // On first iteration, seed from a different level's texture if provided
-            if (j === 0 && seedTexture) {
-                sourceB = {
-                    texture: seedTexture
-                };
-            }
-
-            fullscreenPass(this.gl, shader, {
-                    map_density: inputFBO.texture,
-                    map_iter: sourceB.texture
-                }, {
-                    resolution: level.resolution
-                },
-                level.a
-            );
-            fullscreenPass(this.gl, shader, {
-                    map_density: inputFBO.texture,
-                    map_iter: level.a.texture
-                }, {
-                    resolution: level.resolution
-                },
-                level.b
-            );
-        }
-    }
-
-    /**
-     * Find the level index for a given resolution (or the closest one that doesn't exceed it).
-     */
     levelIndexForResolution(res) {
-        for (let i = this.levels.length - 1; i >= 0; i--) {
-            if (this.levels[i].resolution <= res) return i;
-        }
-        return 0;
+        const index = this.levels.findIndex(level => level.resolution === res);
+        if (index < 0) throw new Error(`No Poisson level for resolution ${res}`);
+        return index;
     }
 
     /**
-     * V-cycle solve: down(1) → up(1) → down(N).
-     * Uses all levels up to maxLevel.
-     * @param {object} inputFBO - the RHS FBO
-     * @param {object} outputFBO - where to copy the final result
-     * @param {number} maxRes - max resolution to solve at (uses levels up to this)
-     * @param {number} fineIter - number of iterations at the finest level in the final down-sweep
+     * Write input minus its mean to output.
      */
-    solve(inputFBO, outputFBO, maxRes, fineIter = 60) {
-        const maxIdx = this.levelIndexForResolution(maxRes);
-        this.clearAll();
-
-        // Down sweep (coarse → fine), 1 sub-iteration each
-        for (let i = 0; i <= maxIdx; i++) {
-            const seed = i > 0 ? this.levels[i - 1].b.texture : null;
-            this.relaxLevel(inputFBO, i, 1, seed);
+    removeMean(inputFBO, outputFBO, res) {
+        let source = inputFBO;
+        for (let i = this.levelIndexForResolution(res) - 1; i >= 0; i--) {
+            this.restrict(source, this.levels[i].residual);
+            source = this.levels[i].residual;
         }
+        this.restrict(source, this.mean);
 
-        // Up sweep (fine → coarse), 1 sub-iteration each
-        for (let i = maxIdx; i >= 0; i--) {
-            const seed = i < maxIdx ? this.levels[i + 1].b.texture : null;
-            this.relaxLevel(inputFBO, i, 1, seed);
-        }
-
-        // Down sweep again, more iterations
-        for (let i = 0; i <= maxIdx; i++) {
-            const seed = i > 0 ? this.levels[i - 1].b.texture : null;
-            this.relaxLevel(inputFBO, i, fineIter, seed);
-        }
-
-        // Copy finest level result to output
-        this.copyToOutput(maxIdx, outputFBO);
+        fullscreenPass(this.gl, this.programs.subtractMean, {
+            map: inputFBO.texture,
+            mean: this.mean.texture
+        }, {}, outputFBO);
     }
 
     /**
-     * Run multiple V-cycles for high-accuracy solves (e.g. heightmap recovery).
-     * Each cycle does down(1) → up(1) → down(fineIter), without clearing between cycles.
+     * @param {object} inputFBO - the right-hand side f
+     * @param {object} outputFBO - where to write u
+     * @param {number} res - resolution of both
+     * @param {number} cycles - number of V-cycles
      */
-    solveMultiVCycle(inputFBO, outputFBO, maxRes, cycles = 8, fineIter = 80, {
-        neumann = false
-    } = {}) {
-        const maxIdx = this.levelIndexForResolution(maxRes);
-        const prog = neumann ? this.poissonNeumannProg : null;
-        this.clearAll();
+    solve(inputFBO, outputFBO, res, cycles = 3) {
+        const top = this.levelIndexForResolution(res);
+        this.removeMean(inputFBO, this.levels[top].f, res);
+        this.clear(this.levels[top].u);
 
-        for (let c = 0; c < cycles; c++) {
-            // Down sweep (coarse → fine), 1 sub-iteration each
-            for (let i = 0; i <= maxIdx; i++) {
-                const seed = i > 0 ? this.levels[i - 1].b.texture : null;
-                this.relaxLevel(inputFBO, i, 1, seed, prog);
-            }
-            // Up sweep (fine → coarse), 1 sub-iteration each
-            for (let i = maxIdx; i >= 0; i--) {
-                const seed = i < maxIdx ? this.levels[i + 1].b.texture : null;
-                this.relaxLevel(inputFBO, i, 1, seed, prog);
-            }
-            // Down sweep again, more iterations at each level
-            for (let i = 0; i <= maxIdx; i++) {
-                const seed = i > 0 ? this.levels[i - 1].b.texture : null;
-                this.relaxLevel(inputFBO, i, fineIter, seed, prog);
-            }
-        }
+        for (let c = 0; c < cycles; c++) this.vCycle(top);
 
-        this.copyToOutput(maxIdx, outputFBO);
+        fullscreenPass(this.gl, this.programs.copy, {
+            map: this.levels[top].u.texture
+        }, {}, outputFBO);
     }
 
-    /**
-     * Coarse-priority solve: single coarse-to-fine pass with many iterations per level.
-     * Used for the Helmholtz decomposition and heightmap recovery.
-     */
-    solveCoarsePriority(inputFBO, outputFBO, maxRes, baseIter = 160) {
-        const maxIdx = this.levelIndexForResolution(maxRes);
-        this.clearAll();
-
-        for (let i = 0; i <= maxIdx; i++) {
-            const subIter = Math.floor(baseIter + 100.0 / ((i + 2) * (i + 1)));
-            const seed = i > 0 ? this.levels[i - 1].b.texture : null;
-            this.relaxLevel(inputFBO, i, subIter, seed);
+    vCycle(index) {
+        const level = this.levels[index];
+        if (index === 0) {
+            this.smooth(level, COARSEST_STEPS);
+            return;
         }
+        const coarse = this.levels[index - 1];
 
-        this.copyToOutput(maxIdx, outputFBO);
+        this.smooth(level, SMOOTHING_STEPS);
+
+        // The coarse grid solves for the remaining error, not for u itself
+        fullscreenPass(this.gl, this.programs.residual, {
+            u: level.u.texture,
+            f: level.f.texture
+        }, {
+            resolution: level.resolution
+        }, level.residual);
+        this.restrict(level.residual, coarse.f);
+        this.clear(coarse.u);
+        this.vCycle(index - 1);
+
+        fullscreenPass(this.gl, this.programs.correct, {
+            u: level.u.texture,
+            coarse: coarse.u.texture
+        }, {}, level.uNext);
+        this.swap(level);
+
+        this.smooth(level, SMOOTHING_STEPS);
     }
 
-    /**
-     * Copy the finest resolved level's result to an output FBO using a shader pass.
-     * (blitFramebuffer requires matching formats; a shader copy is format-agnostic.)
-     */
-    copyToOutput(levelIdx, outputFBO) {
-        const src = this.levels[levelIdx].b;
-        fullscreenPass(this.gl, this.copyProg, {
-                map: src.texture
-            }, {},
-            outputFBO
-        );
+    smooth(level, steps) {
+        for (let i = 0; i < steps; i++) {
+            fullscreenPass(this.gl, this.programs.smooth, {
+                u: level.u.texture,
+                f: level.f.texture
+            }, {
+                resolution: level.resolution
+            }, level.uNext);
+            this.swap(level);
+        }
+    }
+
+    swap(level) {
+        [level.u, level.uNext] = [level.uNext, level.u];
+    }
+
+    restrict(fineFBO, coarseFBO) {
+        fullscreenPass(this.gl, this.programs.restrict, {
+            map: fineFBO.texture
+        }, {}, coarseFBO);
+    }
+
+    clear(fbo) {
+        const gl = this.gl;
+        gl.bindFramebuffer(gl.FRAMEBUFFER, fbo.framebuffer);
+        gl.clearColor(0, 0, 0, 0);
+        gl.clear(gl.COLOR_BUFFER_BIT);
     }
 
     destroy() {
-        const gl = this.gl;
         for (const level of this.levels) {
-            destroyFBO(gl, level.a);
-            destroyFBO(gl, level.b);
+            destroyFBO(this.gl, level.u);
+            destroyFBO(this.gl, level.uNext);
+            destroyFBO(this.gl, level.f);
+            destroyFBO(this.gl, level.residual);
         }
+        destroyFBO(this.gl, this.mean);
         this.levels = [];
     }
 }

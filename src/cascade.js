@@ -1,7 +1,10 @@
 'use strict';
 
 import {
-    createProgram
+    createFBO,
+    createProgram,
+    destroyFBO,
+    fullscreenPass
 } from './gl.js';
 import {
     PoissonSolver
@@ -12,47 +15,12 @@ import {
 import * as Shaders from './shaders.js';
 
 /**
- * Step size and iteration schedule for each cascade level.
- * Coarse levels: large steps, many iterations (cheap).
- * Fine levels: small steps, fewer iterations (expensive but already close).
+ * stepSize is the fraction of the (linearized) error removed per iteration. It means
+ * the same thing at every resolution. The solver becomes unstable as it approaches 2.
  */
 const DEFAULT_SCHEDULE = {
-    8: {
-        stepSize: 0.2,
-        iterations: 180
-    },
-    16: {
-        stepSize: 0.2,
-        iterations: 180
-    },
-    32: {
-        stepSize: 0.3,
-        iterations: 180
-    },
-    64: {
-        stepSize: 0.3,
-        iterations: 130
-    },
-    128: {
-        stepSize: 0.48,
-        iterations: 120
-    },
-    256: {
-        stepSize: 0.48,
-        iterations: 120
-    },
-    512: {
-        stepSize: 1.96,
-        iterations: 120
-    },
-    1024: {
-        stepSize: 0.24,
-        iterations: 120
-    },
-    2048: {
-        stepSize: 0.48,
-        iterations: 120
-    },
+    stepSize: 0.1,
+    iterations: 120
 };
 
 /**
@@ -79,9 +47,13 @@ export class CausticSolver {
             gradient: createProgram(gl, Shaders.fullscreenVert, Shaders.gradientFrag),
             calculateFlow: createProgram(gl, Shaders.fullscreenVert, Shaders.calculateFlowFrag),
             divergence: createProgram(gl, Shaders.fullscreenVert, Shaders.divergenceFrag),
-            addMult: createProgram(gl, Shaders.fullscreenVert, Shaders.addMultFrag),
-            poisson: createProgram(gl, Shaders.fullscreenVert, Shaders.poissonFrag),
-            poissonNeumann: createProgram(gl, Shaders.fullscreenVert, Shaders.poissonNeumannFrag),
+            updateDisplacements: createProgram(gl, Shaders.fullscreenVert, Shaders.updateDisplacementsFrag),
+            upsampleNodes: createProgram(gl, Shaders.fullscreenVert, Shaders.upsampleNodesFrag),
+            subtractMean: createProgram(gl, Shaders.fullscreenVert, Shaders.subtractMeanFrag),
+            restrict: createProgram(gl, Shaders.fullscreenVert, Shaders.restrictFrag),
+            smooth: createProgram(gl, Shaders.fullscreenVert, Shaders.smoothFrag),
+            residual: createProgram(gl, Shaders.fullscreenVert, Shaders.residualFrag),
+            correct: createProgram(gl, Shaders.fullscreenVert, Shaders.correctFrag),
             display: createProgram(gl, Shaders.fullscreenVert, Shaders.displayFrag),
             tonemap: createProgram(gl, Shaders.fullscreenVert, Shaders.tonemapFrag),
             displacementViz: createProgram(gl, Shaders.fullscreenVert, Shaders.displacementVizFrag),
@@ -112,7 +84,7 @@ export class CausticSolver {
      * @param {object} options
      * @param {function} options.onProgress - callback({ level, iteration, totalLevels, resolution })
      * @param {function} options.onLevelComplete - callback(transportLevel) for visualization
-     * @param {object} options.schedule - override default step/iteration schedule
+     * @param {object} options.schedule - { stepSize, iterations } applied at every level
      * @returns {Promise<{heightmapFBO, displacementTexture, finalLevel}>}
      */
     async solve(targetTexture, sourceTexture, options = {}) {
@@ -129,22 +101,16 @@ export class CausticSolver {
         let currentLevel = null;
 
         const totalLevels = this.cascadeLevels.length;
+        const targets = this.buildTargetPyramid(targetTexture);
 
         for (let li = 0; li < totalLevels; li++) {
             if (this.aborted) break;
 
             const res = this.cascadeLevels[li];
-            const config = schedule[res] || {
-                stepSize: 0.001,
-                iterations: 200,
-            };
+            const iterations = schedule.iterations;
+            const stepSize = schedule.stepSize * transportGain;
 
-            // Poisson solve now correctly applies h^2 = 1/res^2 in Jacobi updates.
-            // To keep displacement update magnitudes comparable to previous tuning,
-            // scale the transport step by res^2, then apply a global user gain.
-            const effectiveStepSize = config.stepSize * res * res * transportGain;
-
-            console.log(`Cascade level ${li + 1}/${totalLevels}: ${res}x${res} (${config.iterations} iters, step=${effectiveStepSize} from base=${config.stepSize}, gain=${transportGain})`);
+            console.log(`Cascade level ${li + 1}/${totalLevels}: ${res}x${res} (${iterations} iters, step=${stepSize})`);
 
             // Create transport level for this resolution
             currentLevel = new TransportLevel(
@@ -160,10 +126,10 @@ export class CausticSolver {
 
             // Run iterations
             let lastYieldTime = performance.now();
-            for (let i = 0; i < config.iterations; i++) {
+            for (let i = 0; i < iterations; i++) {
                 if (this.aborted) break;
 
-                currentLevel.iterate(targetTexture, sourceTexture, effectiveStepSize, targetScale);
+                currentLevel.iterate(targets.get(res).texture, sourceTexture, stepSize, targetScale);
 
                 // Yield to browser periodically for UI responsiveness
                 const now = performance.now();
@@ -172,7 +138,7 @@ export class CausticSolver {
                         level: li,
                         resolution: res,
                         iteration: i,
-                        totalIterations: config.iterations,
+                        totalIterations: iterations,
                         totalLevels,
                         transportLevel: currentLevel,
                     });
@@ -201,6 +167,8 @@ export class CausticSolver {
             }
         }
 
+        for (const target of targets.values()) destroyFBO(this.gl, target);
+
         if (this.aborted) {
             if (currentLevel) currentLevel.destroy();
             return null;
@@ -214,6 +182,27 @@ export class CausticSolver {
             displacementTexture: prevDisplacementTexture,
             finalLevel: currentLevel,
         };
+    }
+
+    /**
+     * Average the target down to every cascade resolution, so coarse levels see the
+     * mean of each cell instead of a few point samples.
+     * @returns {Map<number, object>} resolution → FBO
+     */
+    buildTargetPyramid(targetTexture) {
+        const targets = new Map();
+        let source = targetTexture;
+        let program = this.programs.copy;
+        for (const res of [...this.cascadeLevels].reverse()) {
+            const fbo = createFBO(this.gl, res, res, 'R32F', this.gl.LINEAR);
+            fullscreenPass(this.gl, program, {
+                map: source
+            }, {}, fbo);
+            targets.set(res, fbo);
+            source = fbo.texture;
+            program = this.programs.restrict;
+        }
+        return targets;
     }
 
     /**
