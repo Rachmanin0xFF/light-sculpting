@@ -185,15 +185,6 @@
             background: #0a0a0a;
         }
 
-        /* ── Section label ── */
-        .section-title {
-            font-size: 0.65rem;
-            letter-spacing: 0.12em;
-            color: #444;
-            text-transform: uppercase;
-            margin-bottom: 0.1rem;
-        }
-
         /* ══════════════════════════════
            Desktop: sidebar + canvas
            ══════════════════════════════ */
@@ -318,13 +309,12 @@
         <div class="progress-bar" id="progress-bar">
             <div class="progress-fill" id="progress-fill"></div>
         </div>
-        <div class="status" id="status-text">loading…</div>
+        <div class="status" id="status-text">loading</div>
     </header>
 
     <!-- Mobile controls (< 640px) -->
     <div class="top-panel">
         <div class="panel-group file-group">
-            <div class="section-title">Input</div>
             <input type="file" id="file-input-mobile" accept="image/*">
         </div>
         <div class="panel-group param-group">
@@ -364,13 +354,11 @@
         <aside class="sidebar">
 
             <div class="sidebar-section">
-                <div class="section-title">Input</div>
                 <input type="file" id="file-input" accept="image/*">
                 <img id="preview" alt="Target preview">
             </div>
 
             <div class="sidebar-section">
-                <div class="section-title">Parameters</div>
                 <label>
                     Resolution
                     <select id="resolution-select">
@@ -392,13 +380,11 @@
             </div>
 
             <div class="sidebar-section">
-                <div class="section-title">Actions</div>
                 <button id="generate-btn" class="primary" disabled>Generate</button>
                 <button id="abort-btn" class="danger" disabled>Abort</button>
             </div>
 
             <div class="sidebar-section">
-                <div class="section-title">Export</div>
                 <button id="download-btn" disabled>Download Heightmap</button>
                 <button id="download-obj-btn" disabled>Download OBJ</button>
                 <button id="download-raw-btn" disabled>Download Raw</button>

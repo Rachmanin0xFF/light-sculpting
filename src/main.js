@@ -62,7 +62,7 @@ function init() {
 
     transportGainValue.textContent = `${parseFloat(transportGainInput.value).toFixed(1)}×`;
 
-    statusText.textContent = 'Upload a target image to begin.';
+    statusText.textContent = 'upload a target image';
 }
 
 // =============== Image Loading =============== //
@@ -106,7 +106,7 @@ function loadImage(file) {
     return new Promise((resolve, reject) => {
         const img = new Image();
         img.onload = () => resolve(img);
-        img.onerror = () => reject(new Error('Failed to load image'));
+        img.onerror = () => reject(new Error('failed to load image'));
         img.src = URL.createObjectURL(file);
     });
 }
@@ -115,7 +115,7 @@ function loadImage(file) {
 
 async function runSolve() {
     if (!targetTexture) {
-        statusText.textContent = 'Please upload an image first.';
+        statusText.textContent = 'upload a target image';
         return;
     }
 
@@ -136,7 +136,7 @@ async function runSolve() {
 
     solver = new CausticSolver(gl, targetRes);
 
-    statusText.textContent = 'solving...';
+    statusText.textContent = 'solving';
 
     try {
         result = await solver.solve(targetTexture, sourceTexture, {
@@ -153,7 +153,7 @@ async function runSolve() {
                 const levelProgress = iteration / totalIterations;
                 const overallProgress = (level + levelProgress) / totalLevels;
                 progressFill.style.width = `${overallProgress * 100}%`;
-                statusText.textContent = `Level ${level + 1}/${totalLevels} (${resolution}x${resolution}): iteration ${iteration}/${totalIterations}`;
+                statusText.textContent = `level ${level + 1}/${totalLevels} ${resolution}x${resolution} iteration ${iteration}/${totalIterations}`;
                 renderPreview(transportLevel);
             },
             onLevelComplete(transportLevel) {
@@ -163,16 +163,16 @@ async function runSolve() {
         });
 
         if (result) {
-            statusText.textContent = 'Done! Download the heightmap.';
+            statusText.textContent = 'done';
             downloadBtn.disabled = false;
             downloadObjBtn.disabled = false;
             downloadRawBtn.disabled = false;
             renderPreview(result.finalLevel);
         } else {
-            statusText.textContent = 'Aborted.';
+            statusText.textContent = 'aborted';
         }
     } catch (e) {
-        statusText.textContent = `Error: ${e.message}`;
+        statusText.textContent = `error: ${e.message}`;
         console.error(e);
     }
 
@@ -254,10 +254,10 @@ fileInput.addEventListener('change', async (e) => {
         targetTexture = uploadTexture(gl, prepared);
         targetMultiplier = destImageExposure / meanBrightness;
 
-        statusText.textContent = `Image loaded (${img.width}x${img.height} → ${targetRes}x${targetRes}, mean=${meanBrightness.toFixed(3)}). Click Generate.`;
+        statusText.textContent = `image loaded ${img.width}x${img.height} → ${targetRes}x${targetRes}`;
         generateBtn.disabled = false;
     } catch (err) {
-        statusText.textContent = `Failed to load image: ${err.message}`;
+        statusText.textContent = `error: ${err.message}`;
     }
 });
 
@@ -278,7 +278,7 @@ resolutionSelect.addEventListener('change', async () => {
         targetTexture = uploadTexture(gl, prepared);
         targetMultiplier = destImageExposure / meanBrightness;
 
-        statusText.textContent = `Image re-prepared at ${targetRes}x${targetRes}. Click Generate.`;
+        statusText.textContent = `image resized to ${targetRes}x${targetRes}`;
     }
 });
 
