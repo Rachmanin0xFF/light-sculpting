@@ -4,7 +4,7 @@
 <head>
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
-    <title>light-sculpting: caustic engineering</title>
+    <title>light-sculpting caustic engineering</title>
     <link rel="icon" type="image/x-icon" href="favicon.ico">
     <link rel="preconnect" href="https://fonts.googleapis.com">
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
@@ -82,7 +82,7 @@
 
         select,
         button,
-        input[type="file"]::file-selector-button {
+        .file-btn {
             background: #1a1a1a;
             color: #eee;
             border: 1px solid #333;
@@ -102,7 +102,8 @@
         }
 
         select:hover,
-        button:hover:not(:disabled) {
+        button:hover:not(:disabled),
+        .file-btn:hover {
             border-color: #555;
         }
 
@@ -140,40 +141,21 @@
             color: #eee;
         }
 
-        .range-row {
-            display: flex;
-            align-items: center;
-            gap: 0.5rem;
-            min-width: 0;
-        }
-
-        input[type="range"] {
-            flex: 1;
-            min-width: 0;
-            accent-color: #3a7aba;
-            cursor: pointer;
-        }
-
-        .range-value {
-            font-size: 0.75rem;
-            color: #666;
-            min-width: 2.8rem;
-            text-align: right;
-            flex-shrink: 0;
-        }
-
         input[type="file"] {
-            font-family: inherit;
-            font-size: 0.75rem;
-            color: #555;
-            width: 100%;
-            min-width: 0;
+            position: absolute;
+            width: 1px;
+            height: 1px;
+            opacity: 0;
+            pointer-events: none;
         }
 
-        input[type="file"]::file-selector-button {
-            width: auto;
-            margin-right: 0.5rem;
-            margin-bottom: 0.25rem;
+        .file-btn {
+            display: block;
+            text-align: center;
+        }
+
+        input[type="file"]:focus-visible + .file-btn {
+            border-color: #3a7aba;
         }
 
         #preview {
@@ -316,10 +298,11 @@
     <div class="top-panel">
         <div class="panel-group file-group">
             <input type="file" id="file-input-mobile" accept="image/*">
+            <label class="file-btn" for="file-input-mobile">choose file</label>
         </div>
         <div class="panel-group param-group">
             <label>
-                Resolution
+                resolution
                 <select id="resolution-select-mobile">
                     <option value="64">64</option>
                     <option value="128">128</option>
@@ -330,21 +313,12 @@
                 </select>
             </label>
         </div>
-        <div class="panel-group param-group">
-            <label>
-                Transport Gain
-                <div class="range-row">
-                    <input type="range" id="transport-gain-mobile" min="0.1" max="20" step="0.1" value="1.0">
-                    <span class="range-value" id="transport-gain-value-mobile">1.0×</span>
-                </div>
-            </label>
-        </div>
         <div class="panel-group action-group">
-            <button id="generate-btn-mobile" class="primary" disabled>Generate</button>
-            <button id="abort-btn-mobile" class="danger" disabled>Abort</button>
-            <button id="download-btn-mobile" disabled>↓ Heightmap</button>
-            <button id="download-obj-btn-mobile" disabled>↓ OBJ</button>
-            <button id="download-raw-btn-mobile" disabled>↓ Raw</button>
+            <button id="generate-btn-mobile" class="primary" disabled>generate</button>
+            <button id="abort-btn-mobile" class="danger" disabled>abort</button>
+            <button id="download-btn-mobile" disabled>↓ heightmap</button>
+            <button id="download-obj-btn-mobile" disabled>↓ obj</button>
+            <button id="download-raw-btn-mobile" disabled>↓ raw</button>
         </div>
     </div>
 
@@ -355,12 +329,13 @@
 
             <div class="sidebar-section">
                 <input type="file" id="file-input" accept="image/*">
-                <img id="preview" alt="Target preview">
+                <label class="file-btn" for="file-input">choose file</label>
+                <img id="preview" alt="target preview">
             </div>
 
             <div class="sidebar-section">
                 <label>
-                    Resolution
+                    resolution
                     <select id="resolution-select">
                         <option value="64">64</option>
                         <option value="128">128</option>
@@ -370,24 +345,17 @@
                         <option value="2048">2048</option>
                     </select>
                 </label>
-                <label>
-                    Transport Gain
-                    <div class="range-row">
-                        <input type="range" id="transport-gain" min="0.1" max="20" step="0.1" value="1.0">
-                        <span class="range-value" id="transport-gain-value">1.0×</span>
-                    </div>
-                </label>
             </div>
 
             <div class="sidebar-section">
-                <button id="generate-btn" class="primary" disabled>Generate</button>
-                <button id="abort-btn" class="danger" disabled>Abort</button>
+                <button id="generate-btn" class="primary" disabled>generate</button>
+                <button id="abort-btn" class="danger" disabled>abort</button>
             </div>
 
             <div class="sidebar-section">
-                <button id="download-btn" disabled>Download Heightmap</button>
-                <button id="download-obj-btn" disabled>Download OBJ</button>
-                <button id="download-raw-btn" disabled>Download Raw</button>
+                <button id="download-btn" disabled>download heightmap</button>
+                <button id="download-obj-btn" disabled>download obj</button>
+                <button id="download-raw-btn" disabled>download raw</button>
             </div>
 
         </aside>

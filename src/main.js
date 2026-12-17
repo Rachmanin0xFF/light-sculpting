@@ -30,8 +30,6 @@ let result = null;
 const canvas = document.getElementById('canvas');
 const fileInput = document.getElementById('file-input');
 const resolutionSelect = document.getElementById('resolution-select');
-const transportGainInput = document.getElementById('transport-gain');
-const transportGainValue = document.getElementById('transport-gain-value');
 const generateBtn = document.getElementById('generate-btn');
 const abortBtn = document.getElementById('abort-btn');
 const downloadBtn = document.getElementById('download-btn');
@@ -59,8 +57,6 @@ function init() {
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
     gl.bindTexture(gl.TEXTURE_2D, null);
-
-    transportGainValue.textContent = `${parseFloat(transportGainInput.value).toFixed(1)}×`;
 
     statusText.textContent = 'upload a target image';
 }
@@ -120,7 +116,6 @@ async function runSolve() {
     }
 
     const targetRes = parseInt(resolutionSelect.value);
-    const transportGain = parseFloat(transportGainInput.value);
 
     generateBtn.disabled = true;
     abortBtn.disabled = false;
@@ -141,7 +136,6 @@ async function runSolve() {
     try {
         result = await solver.solve(targetTexture, sourceTexture, {
             targetScale: targetMultiplier,
-            transportGain,
             onProgress({
                 level,
                 resolution,
@@ -172,7 +166,7 @@ async function runSolve() {
             statusText.textContent = 'aborted';
         }
     } catch (e) {
-        statusText.textContent = `error: ${e.message}`;
+        statusText.textContent = `error ${e.message}`;
         console.error(e);
     }
 
@@ -257,7 +251,7 @@ fileInput.addEventListener('change', async (e) => {
         statusText.textContent = `image loaded ${img.width}x${img.height} → ${targetRes}x${targetRes}`;
         generateBtn.disabled = false;
     } catch (err) {
-        statusText.textContent = `error: ${err.message}`;
+        statusText.textContent = `error ${err.message}`;
     }
 });
 
@@ -280,11 +274,6 @@ resolutionSelect.addEventListener('change', async () => {
 
         statusText.textContent = `image resized to ${targetRes}x${targetRes}`;
     }
-});
-
-transportGainInput.addEventListener('input', () => {
-    const gain = parseFloat(transportGainInput.value);
-    transportGainValue.textContent = `${gain.toFixed(1)}×`;
 });
 
 generateBtn.addEventListener('click', () => runSolve());

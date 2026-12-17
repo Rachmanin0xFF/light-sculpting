@@ -93,7 +93,6 @@ export class CausticSolver {
                 onLevelComplete = () => {},
                 schedule = DEFAULT_SCHEDULE,
                 targetScale = 1.0,
-                transportGain = 1.0,
         } = options;
 
         this.aborted = false;
@@ -108,7 +107,7 @@ export class CausticSolver {
 
             const res = this.cascadeLevels[li];
             const iterations = schedule.iterations;
-            const stepSize = schedule.stepSize * transportGain;
+            const stepSize = schedule.stepSize;
 
             console.log(`Cascade level ${li + 1}/${totalLevels}: ${res}x${res} (${iterations} iters, step=${stepSize})`);
 
